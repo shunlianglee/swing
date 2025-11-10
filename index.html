@@ -1,0 +1,599 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>遊臺灣｜全螢幕（每縣一點・ESP32 六軸・mqttgo・20 組自訂路線）</title>
+<link rel="preconnect" href="https://unpkg.com">
+<style>
+  :root{
+    --bg:#0b1020; --panel:#121a33; --muted:#9fb0d1; --text:#e8eeff;
+    --dot-off:#253058; --dot-on:#6aa2ff; --pulse:#bcd6ff; --warn:#ffbdbd;
+    --border:#1d2445;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%;margin:0;background:var(--bg);color:var(--text);font-family:ui-sans-serif,system-ui,"Noto Sans TC",Arial}
+  header{min-height:64px;display:flex;align-items:center;gap:10px;padding:8px 14px;border-bottom:1px solid var(--border);flex-wrap:wrap}
+  h1{font-size:16px;margin:0;flex:1}
+  input,button,select{background:#0d1430;color:var(--text);border:1px solid #2a3973;border-radius:8px;padding:6px 10px}
+  button.warn{border-color:#6f2430;color:#ffd2d6}
+  main{height:calc(100vh - 64px);display:grid;grid-template-columns:1fr 420px}
+  @media(max-width:980px){ main{grid-template-columns:1fr} }
+  .map-pane{position:relative;overflow:hidden}
+  .side{border-left:1px solid var(--border);display:flex;flex-direction:column;min-height:0}
+  .section{padding:12px;border-bottom:1px solid var(--border)}
+  .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  .log{flex:1;overflow:auto;padding:12px;white-space:pre-wrap;color:#b9c7ff}
+  .muted{color:var(--muted);font-size:12px}
+  .ok{color:#8ff0a4}
+  .bad{color:#ffbdbd}
+
+  /* SVG sizing */
+  #mapWrap{position:absolute;inset:0;display:flex;align-items:center;justify-content:center}
+  #mapWrap svg{width:100%;height:100%;max-width:100%;max-height:100%;display:block;background:#0d1430}
+
+  /* Dots */
+  .county-dot{fill:var(--dot-off); stroke:#18224a; stroke-width:1.2; cursor:pointer; transition:filter .2s, fill .2s}
+  .county-dot.blue-lit{ fill:var(--dot-on); filter: drop-shadow(0 0 6px var(--dot-on)) drop-shadow(0 0 16px var(--dot-on)); }
+  .county-dot.pulse{ animation:pulse 1.2s ease-in-out infinite; }
+  @keyframes pulse{ 0%{filter:none} 50%{filter:drop-shadow(0 0 6px var(--pulse)) drop-shadow(0 0 14px var(--pulse))} 100%{filter:none} }
+
+  /* Route editor */
+  .list{list-style:none;margin:8px 0 0 0;padding:0;max-height:220px;overflow:auto;border:1px solid var(--border);border-radius:10px}
+  .li{display:flex;align-items:center;gap:8px;padding:6px 8px;border-bottom:1px solid var(--border);background:#0d1430}
+  .li:last-child{border-bottom:none}
+  .handle{cursor:grab;user-select:none;border:1px dashed #2a3973;border-radius:6px;padding:2px 6px}
+  .tag{display:inline-block;margin:4px 6px 0 0;padding:4px 8px;background:#0d1430;border:1px solid var(--border);border-radius:999px}
+  .btn-small{padding:4px 8px;border-radius:8px;border:1px solid #2a3973;background:#0d1430;color:var(--text)}
+  .w100{width:100%}
+</style>
+</head>
+<body>
+<header>
+  <h1>🏝️ 遊臺灣｜全螢幕（每縣一點・ESP32 六軸・mqttgo・20 組自訂路線）</h1>
+  <label class="muted">載入 SVG：</label><input type="file" id="file" accept=".svg" title="可改用其他 SVG"/>
+  <span class="muted">mqttgo：</span>
+  <span id="mqttDot" title="MQTT 狀態" style="width:10px;height:10px;border-radius:50%;display:inline-block;background:#555;vertical-align:middle"></span>
+  <button id="reset">重置進度</button>
+  <button id="btnStart">發送 START</button>
+  <button id="btnStop">發送 STOP</button>
+  <button id="btnResetCmd">發送 RESET</button>
+</header>
+
+<main>
+  <div class="map-pane">
+    <div id="mapWrap"></div>
+  </div>
+  <div class="side">
+    <!-- Dot size + calibration -->
+    <div class="section">
+      <div class="row">
+        <b>圓點大小 r：</b>
+        <input type="range" min="6" max="20" step="1" id="dotSize">
+        <span id="dotSizeVal" class="muted"></span>
+        <span class="muted">（會記住設定）</span>
+      </div>
+      <div class="row" style="margin-top:6px">
+        <b>手動校正：</b>
+        <select id="countySelect"></select>
+        <button id="placeMode" class="btn-small">在地圖點選位置</button>
+        <button id="saveCalib" class="btn-small">儲存</button>
+        <button id="clearCalib" class="btn-small">清除</button>
+      </div>
+      <div class="muted">建議校正：新竹縣、嘉義縣（若自動定位不理想）。</div>
+    </div>
+
+    <!-- Route Manager -->
+    <div class="section">
+      <div class="row">
+        <b>Route Manager（最多 20 組）</b>
+        <select id="presetSelect"></select>
+        <button id="newPreset" class="btn-small">新增</button>
+        <button id="savePreset" class="btn-small">儲存</button>
+        <button id="dupPreset" class="btn-small">複製</button>
+        <button id="delPreset" class="btn-small warn">刪除</button>
+      </div>
+      <div class="row" style="margin-top:6px">
+        <input id="presetName" class="w100" placeholder="路線名稱（例如：順時針環島）">
+      </div>
+      <ol id="routeList" class="list"></ol>
+      <div class="row" style="margin-top:6px">
+        <button id="autoNS" class="btn-small">自動：北→南（同緯度西→東）</button>
+        <button id="autoIsland" class="btn-small">自動：順時針環島（本島→離島）</button>
+        <button id="clearBlue" class="btn-small">清除藍燈</button>
+        <button id="playRoute" class="btn-small">播放示範</button>
+      </div>
+      <div class="row" style="margin-top:6px">
+        <button id="exportPresets" class="btn-small">匯出 JSON</button>
+        <input type="file" id="importFile" accept=".json" style="width:180px">
+        <span class="muted">可匯入/匯出 20 組路線</span>
+      </div>
+      <div class="muted" style="margin-top:6px">拖曳左側把手可調整順序；按「儲存」覆寫目前預設。</div>
+      <div id="routePreview" style="margin-top:6px"></div>
+    </div>
+
+    <div class="section">
+      <div class="row">
+        <span class="muted">count=<span id="cnt">0</span>，angle=<span id="ang">0.0</span>°，ready=<span id="rdy">false</span></span>
+      </div>
+    </div>
+
+    <div class="log" id="log"></div>
+  </div>
+</main>
+
+<!-- MQTT.js -->
+<script src="https://unpkg.com/mqtt/dist/mqtt.min.js"></script>
+<script>
+/* ===== 基本資料：縣市名稱 ===== */
+const CANON = [
+  "基隆市","臺北市","新北市","桃園市","新竹市","新竹縣","苗栗縣","臺中市","彰化縣","南投縣",
+  "雲林縣","嘉義市","嘉義縣","臺南市","高雄市","屏東縣","宜蘭縣","花蓮縣","臺東縣","澎湖縣","金門縣","連江縣"
+];
+const ALIASES = {
+  "基隆市":["基隆","keelung","keelung city"],
+  "臺北市":["台北","taipei","taipei city"],
+  "新北市":["新北","new taipei","new taipei city","taipei county"],
+  "桃園市":["桃園","taoyuan","taoyuan city"],
+  "新竹市":["新竹市","hsinchu city","hsinchu"],
+  "新竹縣":["新竹縣","hsinchu county"],
+  "苗栗縣":["苗栗","miaoli","miaoli county"],
+  "臺中市":["台中","taichung","taichung city","taichung county"],
+  "彰化縣":["彰化","changhua","changhua county"],
+  "南投縣":["南投","nantou","nantou county"],
+  "雲林縣":["雲林","yunlin","yunlin county"],
+  "嘉義市":["嘉義市","chiayi city","chiayi"],
+  "嘉義縣":["嘉義縣","chiayi county"],
+  "臺南市":["台南","tainan","tainan city","tainan county"],
+  "高雄市":["高雄","kaohsiung","kaohsiung city","kaohsiung county"],
+  "屏東縣":["屏東","pingtung","pingtung county"],
+  "宜蘭縣":["宜蘭","yilan","yilan county"],
+  "花蓮縣":["花蓮","hualien","hualien county"],
+  "臺東縣":["台東","taitung","taitung county"],
+  "澎湖縣":["澎湖","penghu","penghu county"],
+  "金門縣":["金門","kinmen","kinmen county"],
+  "連江縣":["連江","lienchiang","lienchiang county","馬祖","matsu"]
+};
+
+/* ===== DOM ===== */
+const mapWrap = document.getElementById("mapWrap");
+const routeList = document.getElementById("routeList");
+const routePreview = document.getElementById("routePreview");
+const presetSelect = document.getElementById("presetSelect");
+const presetName = document.getElementById("presetName");
+const dotSizeInput = document.getElementById("dotSize");
+const dotSizeVal = document.getElementById("dotSizeVal");
+const countySelect = document.getElementById("countySelect");
+const logEl = document.getElementById("log");
+const cntEl = document.getElementById("cnt");
+const angEl = document.getElementById("ang");
+const rdyEl = document.getElementById("rdy");
+const mqttDot = document.getElementById("mqttDot");
+
+/* ===== 狀態 ===== */
+let mapSvg = null;
+let countyDots = [];         // {name,cx,cy,dot}
+let nameToDot = new Map();
+let manualCalib = {};        // name -> {cx,cy}
+let placing = false;
+let rDot = 12;               // dot radius
+let timerDemo = null;
+
+/* Route presets（最多 20 組） */
+let PRESETS = [];            // [{id,name,route:[names]}]
+let activePresetId = null;
+
+/* 進度（由 mqtt 或示範控制） */
+let progressIndex = 0;
+
+/* ===== 小工具 ===== */
+function log(s){ logEl.textContent = `[${new Date().toLocaleTimeString()}] `+s+"\n"+logEl.textContent; }
+const nz = s => (s||"").toLowerCase().replace(/台/g,"臺").replace(/[\s\-_. ,]/g,"").replace(/市|縣|county|city|province|prefecture/g,"");
+function toCanonName(raw){
+  const k = nz(raw); if(!k) return null;
+  for(const c of CANON) if(nz(c)===k) return c;
+  for(const [canon, arr] of Object.entries(ALIASES)) for(const a of arr) if(nz(a)===k) return canon;
+  for(const [canon, arr] of Object.entries(ALIASES)) for(const a of arr){ const m=nz(a); if(k.includes(m)||m.includes(k)) return canon; }
+  return null;
+}
+function iterShapes(root){ return Array.from(root.querySelectorAll("path,polygon,polyline")); }
+function iterTexts(root){ return Array.from(root.querySelectorAll("text")); }
+function unionBBox(bb,b){ if(!bb) return b; const x=Math.min(bb.x,b.x), y=Math.min(bb.y,b.y); const r=Math.max(bb.x+bb.width,b.x+b.width), bt=Math.max(bb.y+bb.height,b.y+b.height); return {x,y,width:(r-x),height:(bt-y)}; }
+function makeSvgResponsive(){
+  if(!mapSvg) return;
+  mapSvg.setAttribute("preserveAspectRatio","xMidYMid meet");
+  if(!mapSvg.getAttribute("viewBox")){
+    try{ const bb = mapSvg.getBBox(); mapSvg.setAttribute("viewBox", `${bb.x} ${bb.y} ${bb.width} ${bb.height}`); }catch(_e){}
+  }
+  mapSvg.removeAttribute("width"); mapSvg.removeAttribute("height");
+}
+
+/* ===== localStorage ===== */
+function loadLS(){
+  try{
+    manualCalib = JSON.parse(localStorage.getItem("tw_county_calib")||"{}");
+    PRESETS = JSON.parse(localStorage.getItem("tw_route_presets")||"[]");
+    rDot = parseInt(localStorage.getItem("tw_dot_radius")||"12",10);
+  }catch(_){ manualCalib = {}; PRESETS = []; rDot = 12; }
+}
+function saveLS(){
+  localStorage.setItem("tw_county_calib", JSON.stringify(manualCalib));
+  localStorage.setItem("tw_route_presets", JSON.stringify(PRESETS));
+  localStorage.setItem("tw_dot_radius", String(rDot));
+}
+
+/* ===== 一縣一點（含手動校正覆蓋） ===== */
+function createDot(name,cx,cy){
+  const dot = document.createElementNS("http://www.w3.org/2000/svg","circle");
+  dot.setAttribute("class","county-dot"); dot.setAttribute("cx",cx); dot.setAttribute("cy",cy); dot.setAttribute("r",rDot);
+  dot.dataset.name = name;
+  dot.addEventListener("click",()=> dot.classList.toggle("blue-lit"));
+  mapSvg.appendChild(dot);
+  countyDots.push({name,cx,cy,dot});
+  nameToDot.set(name,dot);
+}
+function rebuildDotSizes(){ countyDots.forEach(d=> d.dot.setAttribute("r", rDot)); }
+function buildCountyDots(){
+  nameToDot.clear(); countyDots = [];
+  const missing = new Set(CANON);
+  // 1) 自動：形狀分組
+  const groups = new Map();
+  iterShapes(mapSvg).forEach(el=>{
+    const src = el.getAttribute("data-name") || el.getAttribute("name") || el.getAttribute("id") || el.getAttribute("class") || (el.querySelector("title")?.textContent) || "";
+    let cname = toCanonName(src);
+    if(!cname){ const g = el.closest("g"); if(g) cname = toCanonName(g.getAttribute("id")||g.getAttribute("class")||g.getAttribute("name")); }
+    if(!cname) return;
+    if(!groups.has(cname)) groups.set(cname,[]);
+    groups.get(cname).push(el);
+  });
+  groups.forEach((arr,cname)=>{
+    let bb=null; arr.forEach(el=>{ try{ bb=unionBBox(bb, el.getBBox()); }catch(_e){} });
+    if(!bb) return;
+    const cx=bb.x+bb.width/2, cy=bb.y+bb.height/2;
+    createDot(cname,cx,cy);
+    missing.delete(cname);
+  });
+  // 2) 自動：文字標籤
+  if(missing.size){
+    iterTexts(mapSvg).forEach(tx=>{
+      const cname = toCanonName((tx.textContent||"").trim());
+      if(!cname || !missing.has(cname)) return;
+      const x = parseFloat(tx.getAttribute("x") || tx.querySelector("tspan")?.getAttribute("x"));
+      const y = parseFloat(tx.getAttribute("y") || tx.querySelector("tspan")?.getAttribute("y"));
+      if(Number.isFinite(x)&&Number.isFinite(y)){ createDot(cname,x,y); missing.delete(cname); }
+    });
+  }
+  // 3) 手動校正覆蓋
+  for(const [name,cfg] of Object.entries(manualCalib)){
+    const old = nameToDot.get(name);
+    if(old){ old.remove(); }
+    createDot(name, cfg.cx, cfg.cy);
+    missing.delete(name);
+  }
+  // 縣市選單
+  countySelect.innerHTML = "";
+  CANON.forEach(n=>{
+    const opt = document.createElement("option");
+    opt.value=n; opt.textContent=n; countySelect.appendChild(opt);
+  });
+  if(missing.size) log("⚠️ 尚缺："+Array.from(missing).join("、"));
+  else log("✅ 22 縣市圓點全部完成");
+}
+
+/* ===== 手動點位 ===== */
+document.getElementById("placeMode").onclick = ()=>{
+  if(!mapSvg) return alert("請先載入地圖");
+  placing = true;
+  log("🧭 請在地圖上點選『"+countySelect.value+"』的位置");
+  mapSvg.style.cursor = "crosshair";
+  mapSvg.addEventListener("click", placeOnce, {once:true});
+};
+function placeOnce(evt){
+  const pt = getSvgPoint(evt);
+  const name = countySelect.value;
+  manualCalib[name] = {cx: pt.x, cy: pt.y};
+  const old = nameToDot.get(name);
+  if(old) old.remove();
+  createDot(name, pt.x, pt.y);
+  mapSvg.style.cursor = "default";
+  placing = false;
+  saveLS();
+  log("📍 已設定 "+name+" 位置 ("+pt.x.toFixed(1)+", "+pt.y.toFixed(1)+")");
+}
+function getSvgPoint(evt){
+  const pt = mapSvg.createSVGPoint();
+  pt.x = evt.clientX; pt.y = evt.clientY;
+  const ctm = mapSvg.getScreenCTM().inverse();
+  return pt.matrixTransform(ctm);
+}
+document.getElementById("saveCalib").onclick = ()=>{ saveLS(); log("✅ 已儲存校正"); };
+document.getElementById("clearCalib").onclick = ()=>{
+  localStorage.removeItem("tw_county_calib"); manualCalib={}; saveLS(); buildCountyDots(); log("🧹 已清除校正");
+};
+
+/* ===== Dot size control ===== */
+function initDotSize(){
+  dotSizeInput.value = rDot;
+  dotSizeVal.textContent = rDot;
+  dotSizeInput.oninput = (e)=>{
+    rDot = parseInt(e.target.value,10);
+    dotSizeVal.textContent = rDot;
+    rebuildDotSizes();
+    saveLS();
+  };
+}
+
+/* ===== Route Manager ===== */
+function renderPresetOptions(){
+  presetSelect.innerHTML = "";
+  PRESETS.forEach(p=>{
+    const opt = document.createElement("option");
+    opt.value = p.id; opt.textContent = p.name || ("路線 "+p.id);
+    presetSelect.appendChild(opt);
+  });
+  if(PRESETS.length===0){
+    activePresetId = null;
+    presetName.value = "";
+    routeList.innerHTML = "";
+    routePreview.innerHTML = "";
+  }else{
+    if(!activePresetId) activePresetId = PRESETS[0].id;
+    presetSelect.value = activePresetId;
+    loadPresetToEditor(activePresetId);
+  }
+}
+function loadPresetToEditor(id){
+  const p = PRESETS.find(x=> x.id===id); if(!p) return;
+  presetName.value = p.name || "";
+  buildEditorList(p.route);
+  renderPreview(p.route);
+  progressIndex = 0;
+  clearBlue();
+}
+function buildEditorList(routeArr){
+  routeList.innerHTML = "";
+  routeArr.forEach((name,idx)=>{
+    const li = document.createElement("li");
+    li.className = "li"; li.draggable = true; li.dataset.name = name;
+    li.innerHTML = `<span class="handle">↕</span><span>${idx+1}. ${name}</span>`;
+    addDnD(li);
+    routeList.appendChild(li);
+  });
+}
+function readEditorRoute(){ return Array.from(routeList.querySelectorAll(".li")).map(li=> li.dataset.name); }
+function renderPreview(arr){ routePreview.innerHTML = arr.map((n,i)=>`<span class="tag">${i+1}.${n}</span>`).join(""); }
+function addDnD(li){
+  li.addEventListener("dragstart", e=>{ e.dataTransfer.setData("text/plain", li.dataset.name); li.classList.add("dragging"); });
+  li.addEventListener("dragend", ()=> li.classList.remove("dragging"));
+  routeList.addEventListener("dragover", e=>{
+    e.preventDefault();
+    const after = getDragAfterElement(routeList, e.clientY);
+    const dragging = routeList.querySelector(".dragging");
+    if(!dragging) return;
+    if(after==null) routeList.appendChild(dragging);
+    else routeList.insertBefore(dragging, after);
+  });
+}
+function getDragAfterElement(container, y){
+  const els = [...container.querySelectorAll(".li:not(.dragging)")];
+  return els.reduce((closest,child)=>{
+    const box = child.getBoundingClientRect();
+    const offset = y - box.top - box.height/2;
+    if(offset<0 && offset>closest.offset){ return {offset:offset, element:child}; } else { return closest; }
+  }, {offset: Number.NEGATIVE_INFINITY}).element;
+}
+function clearBlue(){ countyDots.forEach(d=> d.dot.classList.remove("blue-lit","pulse")); }
+
+document.getElementById("newPreset").onclick = ()=>{
+  if(PRESETS.length>=20){ alert("最多 20 組路線"); return; }
+  const auto = countyDots.slice().sort((a,b)=> Math.abs(a.cy-b.cy)<0.5 ? (a.cx-b.cx) : (a.cy-b.cy)).map(d=> d.name);
+  const id = Date.now();
+  PRESETS.push({id, name:"新路線", route:auto});
+  activePresetId = id;
+  saveLS(); renderPresetOptions();
+  log("🆕 已新增路線（北→南排序作為初始內容）");
+};
+document.getElementById("savePreset").onclick = ()=>{
+  if(!activePresetId) return;
+  const p = PRESETS.find(x=> x.id===activePresetId);
+  if(!p) return;
+  p.name = presetName.value.trim() || p.name;
+  p.route = readEditorRoute();
+  saveLS(); renderPreview(p.route);
+  log("💾 已儲存目前路線");
+};
+document.getElementById("dupPreset").onclick = ()=>{
+  if(!activePresetId) return;
+  if(PRESETS.length>=20){ alert("最多 20 組路線"); return; }
+  const p = PRESETS.find(x=> x.id===activePresetId); if(!p) return;
+  const id = Date.now();
+  PRESETS.push({id, name:(p.name||"路線")+" 複本", route:[...p.route]});
+  activePresetId = id;
+  saveLS(); renderPresetOptions();
+  log("📄 已複製路線");
+};
+document.getElementById("delPreset").onclick = ()=>{
+  if(!activePresetId) return;
+  PRESETS = PRESETS.filter(x=> x.id!==activePresetId);
+  activePresetId = null;
+  saveLS(); renderPresetOptions();
+  log("🗑️ 已刪除路線");
+};
+presetSelect.onchange = ()=>{ activePresetId = parseInt(presetSelect.value,10); loadPresetToEditor(activePresetId); };
+
+document.getElementById("autoNS").onclick = ()=>{
+  const arr = countyDots.slice().sort((a,b)=> Math.abs(a.cy-b.cy)<0.5 ? (a.cx-b.cx) : (a.cy-b.cy)).map(d=> d.name);
+  buildEditorList(arr); renderPreview(arr); log("🔀 已按北→南自動排序");
+};
+document.getElementById("autoIsland").onclick = ()=>{
+  const prefer = ["基隆市","新北市","臺北市","桃園市","新竹縣","新竹市","苗栗縣","臺中市","彰化縣","南投縣",
+                  "雲林縣","嘉義縣","嘉義市","臺南市","高雄市","屏東縣","臺東縣","花蓮縣","宜蘭縣","澎湖縣","金門縣","連江縣"];
+  const arr = prefer.filter(n=> nameToDot.has(n));
+  buildEditorList(arr); renderPreview(arr); log("🧭 已套用順時針環島順序（本島→離島）");
+};
+document.getElementById("playRoute").onclick = ()=>{
+  if(timerDemo) { clearInterval(timerDemo); timerDemo=null; }
+  const arr = readEditorRoute();
+  if(!arr.length) return;
+  clearBlue(); progressIndex = 0;
+  timerDemo = setInterval(()=>{
+    if(progressIndex > arr.length){ clearInterval(timerDemo); timerDemo=null; return; }
+    arr.slice(0,progressIndex).forEach(n=> nameToDot.get(n)?.classList.add("blue-lit"));
+    countyDots.forEach(d=> d.dot.classList.remove("pulse"));
+    const next = arr[progressIndex];
+    if(next) nameToDot.get(next)?.classList.add("pulse");
+    progressIndex++;
+    cntEl.textContent = String(progressIndex);
+  }, 700);
+};
+document.getElementById("clearBlue").onclick = ()=> clearBlue();
+
+/* 匯出/匯入 JSON */
+document.getElementById("exportPresets").onclick = ()=>{
+  const data = new Blob([JSON.stringify(PRESETS, null, 2)], {type:"application/json"});
+  const url = URL.createObjectURL(data);
+  const a = document.createElement("a");
+  a.href = url; a.download = "tw_route_presets.json"; a.click();
+  URL.revokeObjectURL(url);
+  log("⬇️ 已匯出路線 JSON");
+};
+document.getElementById("importFile").addEventListener("change", async (e)=>{
+  const f = e.target.files?.[0]; if(!f) return;
+  try{
+    const txt = await f.text();
+    const arr = JSON.parse(txt);
+    if(!Array.isArray(arr)) throw new Error("格式錯誤");
+    PRESETS = arr.slice(0,20);
+    saveLS(); renderPresetOptions();
+    log("⬆️ 已匯入路線 JSON");
+  }catch(err){
+    alert("匯入失敗："+err.message);
+  }
+});
+
+/* ===== 進度顯示 ===== */
+function activeRoute(){ const p = PRESETS.find(x=> x.id===activePresetId); return p? p.route: []; }
+function pulseTarget(on){
+  countyDots.forEach(d=> d.dot.classList.remove("pulse"));
+  if(!on) return;
+  const arr = activeRoute();
+  if(progressIndex >= arr.length) return;
+  nameToDot.get(arr[progressIndex])?.classList.add("pulse");
+}
+function progressTo(i){
+  const arr = activeRoute();
+  if(i<0) i=0; if(i>arr.length) i=arr.length;
+  clearBlue();
+  for(let k=0;k<i;k++) nameToDot.get(arr[k])?.classList.add("blue-lit");
+  progressIndex=i; pulseTarget(true);
+  cntEl.textContent = String(progressIndex);
+}
+
+/* ===== 重置按鈕 ===== */
+document.getElementById("reset").onclick = ()=>{
+  progressIndex=0; clearBlue(); pulseTarget(true);
+  cntEl.textContent = "0";
+  window.__resetMqttProgress && window.__resetMqttProgress();
+  log("🧹 已重置進度");
+};
+
+/* ===== 初始化：載入外部 SVG（預設同資料夾） ===== */
+async function loadSvgFileDefault(){
+  try{
+    const txt = await fetch("Taiwan_map_labeled.svg").then(r=>r.text());
+    mapWrap.innerHTML = txt;
+    initWithCurrentSvg();
+  }catch(e){
+    mapWrap.innerHTML = "<div style='padding:14px' class='muted'>請以右上角「載入 SVG」選擇 Taiwan_map_labeled.svg</div>";
+  }
+}
+document.getElementById("file").addEventListener("change", async (e)=>{
+  const f = e.target.files?.[0]; if(!f) return;
+  const txt = await f.text();
+  mapWrap.innerHTML = txt;
+  initWithCurrentSvg();
+});
+
+/* ===== 初始化：組裝地圖與 UI ===== */
+function initWithCurrentSvg(){
+  mapSvg = mapWrap.querySelector("svg");
+  if(!mapSvg){ log("⚠️ 未找到 <svg>"); return; }
+  makeSvgResponsive();
+  buildCountyDots();
+  initDotSize(); rebuildDotSizes();
+
+  if(PRESETS.length===0){
+    const auto = countyDots.slice().sort((a,b)=> Math.abs(a.cy-b.cy)<0.5 ? (a.cx-b.cx) : (a.cy-b.cy)).map(d=> d.name);
+    PRESETS = [{id: Date.now(), name: "預設：北→南", route: auto}];
+    activePresetId = PRESETS[0].id;
+    saveLS();
+  }
+  renderPresetOptions();
+  pulseTarget(true);
+  log("✅ 地圖載入完成（自適應 / 手動校正 / 20 組路線 / 可調圓點大小）");
+}
+
+/* ===== 啟動：載入儲存 & 預設 SVG ===== */
+loadLS();
+loadSvgFileDefault();
+
+/* ================= MQTT（mqttgo）================= */
+const MQTT_WSS_URL = 'wss://mqttgo.io:8084/mqtt';
+const TPX_DATA  = 'tw/island/data';
+const TPX_SWING = 'tw/island/event/swing';
+const TPX_CMD   = 'tw/island/cmd';
+
+let client = null;
+let webCount = 0;
+
+function mqttConnect(){
+  client = mqtt.connect(MQTT_WSS_URL, {
+    clientId: 'tw-web-' + Math.random().toString(16).slice(2),
+    keepalive: 30,
+    reconnectPeriod: 1500,
+  });
+
+  client.on('connect', ()=>{
+    mqttDot.style.background = '#2ecc71';
+    client.subscribe(TPX_SWING);
+    client.subscribe(TPX_DATA);
+    log('🔌 MQTT connected (mqttgo)');
+  });
+  client.on('reconnect', ()=>{ mqttDot.style.background = '#e6b800'; });
+  client.on('close', ()=>{ mqttDot.style.background = '#555'; });
+  client.on('error', ()=>{ mqttDot.style.background = '#ff6b6b'; });
+
+  client.on('message', (topic, message)=>{
+    try{
+      const data = JSON.parse(message.toString());
+      if(topic===TPX_SWING){
+        webCount = (typeof data.count==='number') ? data.count : (webCount+1);
+        progressTo(webCount);
+      }else if(topic===TPX_DATA){
+        if(typeof data.angle==='number') angEl.textContent = data.angle.toFixed(1);
+        if(typeof data.ready==='boolean') rdyEl.textContent = String(data.ready);
+        if(typeof data.count==='number' && data.count!==webCount){
+          webCount = data.count; progressTo(webCount);
+        }
+      }
+    }catch(e){}
+  });
+}
+mqttConnect();
+
+/* 讓「重置進度」時也把本地 webCount 歸零（不影響裝置端） */
+window.__resetMqttProgress = function(){ webCount = 0; };
+
+/* 從網頁端發送簡單控制（可選） */
+function sendCmd(s){
+  if(!client || client.disconnected) return alert("尚未連上 mqttgo");
+  client.publish(TPX_CMD, s, {qos:0, retain:false});
+  log("➡️ 已送出指令："+s);
+}
+document.getElementById("btnStart").onclick = ()=> sendCmd("START");
+document.getElementById("btnStop").onclick  = ()=> sendCmd("STOP");
+document.getElementById("btnResetCmd").onclick = ()=>{ sendCmd("RESET"); window.__resetMqttProgress(); progressTo(0); };
+
+</script>
+</body>
+</html>
